@@ -1,6 +1,7 @@
 mod api;
 mod app;
 mod db;
+mod issues;
 mod ui;
 
 use std::env;
@@ -26,7 +27,7 @@ fn main() -> Result<()> {
         exit(401);
     }
     let db = Db::open(&db_path()?)?;
-    let accounts = db.list().unwrap_or_default();
+    let accounts = db.list()?;
 
     let mut app = App::new(db, accounts);
     app.start_fetch();

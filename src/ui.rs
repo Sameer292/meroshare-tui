@@ -9,6 +9,7 @@ use ratatui::Frame;
 
 use crate::api::PortfolioSummary;
 use crate::app::{App, FormState, RowState, Tab};
+use crate::issues::{self, ApplicationState};
 
 const ACCENT: Color = Color::Cyan;
 const MUTED: Color = Color::DarkGray;
@@ -111,7 +112,7 @@ fn render_selectable_table(
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(ACCENT))
-        .padding(Padding::new(1, 1, 1, 1))
+        .padding(Padding::horizontal(1))
         .title(Line::from(Span::styled(
             title,
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
@@ -120,6 +121,7 @@ fn render_selectable_table(
 
     let inner = block.inner(area);
 
+    let has_rows = !rows.is_empty();
     let table = Table::new(rows, widths)
         .header(header)
         .block(block)
@@ -129,9 +131,18 @@ fn render_selectable_table(
     state.select(Some(selected));
     f.render_stateful_widget(table, area, &mut state);
 
+    if !has_rows || inner.height <= 3 {
+        return;
+    }
     let offset = state.offset();
     let y = inner.y + 3 + (selected.saturating_sub(offset)) as u16 * 3;
-    let sel_area = Rect::new(inner.x, y, inner.width, 3);
+    let sel_area = Rect::new(
+        inner.x.saturating_sub(1),
+        y,
+        inner.width.saturating_add(2),
+        3,
+    )
+    .intersection(area);
     let sel_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -151,26 +162,34 @@ pub fn render(f: &mut Frame, app: &App) {
     match app.tab {
         Tab::Dashboard => render_dashboard(f, app, body),
         Tab::Accounts => render_accounts(f, app, body),
+        Tab::Issues => render_issues(f, app, body),
     }
     render_footer(f, app, footer);
 
-    if let Some(state) = &app.form {
+    if app.issue_open {
+        render_issue_detail(f, app);
+    } else if let Some(state) = &app.form {
         render_form(f, state);
     } else if let Some(idx) = app.detail {
         render_detail(f, app, idx);
     } else if let Some(idx) = app.confirm_delete {
         render_confirm(f, app, idx);
     }
+    if app.apply_dialog {
+        render_apply_dialog(f, app);
+    }
 }
 
 fn render_header(f: &mut Frame, app: &App, area: Rect) {
     let tabs = Tabs::new(vec![
         Line::from("  Dashboard  "),
+        Line::from("  Issues  "),
         Line::from("  Accounts  "),
     ])
     .select(match app.tab {
         Tab::Dashboard => 0,
-        Tab::Accounts => 1,
+        Tab::Issues => 1,
+        Tab::Accounts => 2,
     })
     .highlight_style(
         Style::default()
@@ -195,28 +214,47 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_footer(f: &mut Frame, app: &App, area: Rect) {
-    let (left, right) =
-        if app.tab == Tab::Accounts && app.form.is_none() && app.confirm_delete.is_none() {
-            (
-                " q quit  |  Tab switch  |  a add  |  d delete  |  s hide  |  r refresh  ",
-                (if app.loading {
-                    format!("{} fetching...", app.spinner())
-                } else {
-                    app.message.clone()
-                })
-                .to_string(),
-            )
-        } else {
-            (
-                " q quit  |  Tab switch  |  s hide  |  r refresh  |  h/j/k/l move  ",
-                (if app.loading {
-                    format!("{} fetching...", app.spinner())
-                } else {
-                    app.message.clone()
-                })
-                .to_string(),
-            )
-        };
+    let (left, right) = if app.tab == Tab::Accounts
+        && app.form.is_none()
+        && app.confirm_delete.is_none()
+    {
+        (
+            " q quit  |  (Shift+)Tab switch  |  a add  |  e edit / CRN / MPIN  |  d delete  |  r refresh  ",
+            (if app.loading {
+                format!("{} fetching...", app.spinner())
+            } else {
+                app.message.clone()
+            })
+            .to_string(),
+        )
+    } else if app.tab == Tab::Issues {
+        (
+            " q quit  |  (Shift+)Tab switch  |  Enter details / apply  |  j/k move  |  r refresh  ",
+            if app.issue_loading || app.preparing || app.applying {
+                format!(
+                    "{} {}",
+                    app.spinner(),
+                    if app.applying {
+                        "applying…"
+                    } else {
+                        "checking accounts…"
+                    }
+                )
+            } else {
+                app.message.clone()
+            },
+        )
+    } else {
+        (
+            " q quit  |  (Shift+)Tab switch  |  s hide  |  r refresh  |  h/j/k/l move  ",
+            (if app.loading {
+                format!("{} fetching...", app.spinner())
+            } else {
+                app.message.clone()
+            })
+            .to_string(),
+        )
+    };
 
     let line = Line::from(vec![
         Span::raw(left),
@@ -445,77 +483,92 @@ fn render_accounts(f: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
-    let mut rows: Vec<Row> = Vec::new();
-    for (i, acc) in app.accounts.iter().enumerate() {
-        let mask = "*".repeat(acc.password.len());
-        let email = match app.rows.get(i) {
-            Some(RowState::Ok(p)) => p.email.clone(),
-            Some(RowState::Loading) => "...".into(),
-            _ => "ERR".into(),
-        };
-        rows.push(make_row(vec![
-            Line::from((i + 1).to_string())
-                .style(Style::default().fg(MUTED))
-                .alignment(Alignment::Center),
-            Line::from(acc.name.clone()).add_modifier(Modifier::BOLD),
-            Line::from(acc.client_id.to_string())
-                .style(Style::default().fg(WARN).add_modifier(Modifier::BOLD))
-                .alignment(Alignment::Center),
-            Line::from(acc.username.clone())
-                .style(Style::default().fg(MUTED))
-                .alignment(Alignment::Center),
-            Line::from(email).style(Style::default().fg(MUTED)),
-            Line::from(acc.demat.clone())
-                .style(Style::default().fg(MUTED))
-                .alignment(Alignment::Center),
-            Line::from(acc.client_code.clone())
-                .style(Style::default().fg(MUTED))
-                .alignment(Alignment::Center),
-            Line::from(mask).style(Style::default().fg(MUTED)),
-        ]));
-    }
-
-    let header = make_header(vec![
-        Line::from("SN")
-            .add_modifier(Modifier::BOLD)
-            .alignment(Alignment::Center),
-        Line::from("Name").add_modifier(Modifier::BOLD),
-        Line::from("Client ID")
-            .add_modifier(Modifier::BOLD)
-            .alignment(Alignment::Center),
-        Line::from("Username")
-            .add_modifier(Modifier::BOLD)
-            .alignment(Alignment::Center),
-        Line::from("Email").add_modifier(Modifier::BOLD),
-        Line::from("Demat")
-            .add_modifier(Modifier::BOLD)
-            .alignment(Alignment::Center),
-        Line::from("Client Code")
-            .add_modifier(Modifier::BOLD)
-            .alignment(Alignment::Center),
-        Line::from("Password").add_modifier(Modifier::BOLD),
-    ]);
-
-    let widths = vec![
-        Constraint::Length(8),
-        Constraint::Min(14),
-        Constraint::Length(14),
-        Constraint::Min(14),
-        Constraint::Min(36),
-        Constraint::Min(28),
-        Constraint::Length(14),
-        Constraint::Min(10),
-    ];
-
+    let [table_area, details_area] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(6)]).areas(area);
+    let rows = app
+        .accounts
+        .iter()
+        .enumerate()
+        .map(|(i, acc)| {
+            let (asba, color) = match (acc.crn.is_empty(), acc.transaction_pin.is_empty()) {
+                (true, true) => ("CRN / MPIN missing", WARN),
+                (true, false) => ("CRN missing", WARN),
+                (false, true) => ("MPIN missing", WARN),
+                (false, false) => ("Ready to apply", GOOD),
+            };
+            make_row(vec![
+                Line::from((i + 1).to_string())
+                    .fg(MUTED)
+                    .alignment(Alignment::Center),
+                Line::from(acc.name.clone()).bold(),
+                Line::from(acc.username.clone()).fg(MUTED),
+                Line::from(acc.demat.clone()).fg(MUTED),
+                Line::from(acc.email.clone()).fg(MUTED),
+                Line::from(asba).fg(color),
+            ])
+        })
+        .collect();
     render_selectable_table(
         f,
-        area,
+        table_area,
         " Accounts ",
         rows,
-        header,
-        widths,
+        make_header(vec![
+            Line::from("SN"),
+            Line::from("Name"),
+            Line::from("Username"),
+            Line::from("Demat"),
+            Line::from("Email"),
+            Line::from("ASBA"),
+        ]),
+        vec![
+            Constraint::Length(4),
+            Constraint::Fill(2),
+            Constraint::Length(12),
+            Constraint::Length(18),
+            Constraint::Fill(3),
+            Constraint::Length(19),
+        ],
         app.accounts_selected,
     );
+    if let Some(acc) = app.accounts.get(app.accounts_selected) {
+        let status = match app.rows.get(app.accounts_selected) {
+            Some(RowState::Ok(_)) => "Portfolio loaded".to_string(),
+            Some(RowState::Loading) => "Loading portfolio…".to_string(),
+            Some(RowState::Err(e)) => e.clone(),
+            None => String::new(),
+        };
+        let value = |s: &str| {
+            if s.is_empty() {
+                "—".to_string()
+            } else {
+                s.to_string()
+            }
+        };
+        let lines = vec![
+            Line::from(format!(
+                "Client ID: {} | Client code: {} | Contact: {}",
+                acc.client_id,
+                acc.client_code,
+                value(&acc.contact)
+            )),
+            Line::from(format!(
+                "MeroShare expires: {} | Demat expires: {}",
+                value(&acc.expires_at),
+                value(&acc.demat_expires_at)
+            )),
+            Line::from(format!(
+                "Password expires: {}",
+                value(&acc.password_expires_at)
+            )),
+            Line::from(status).fg(MUTED),
+        ];
+        f.render_widget(
+            Paragraph::new(lines)
+                .block(title_block(" Selected Account ").padding(Padding::horizontal(1))),
+            details_area,
+        );
+    }
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
@@ -535,14 +588,18 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
 
 fn render_form(f: &mut Frame, form: &FormState) {
     let area = f.area();
-    let popup = centered_rect(46, 55, area);
+    let popup = centered_rect(72, 70, area);
     let inner = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(ACCENT))
         .padding(Padding::horizontal(2))
         .title(Span::styled(
-            " Add Account ",
+            if form.account_id == 0 {
+                " Add Account "
+            } else {
+                " Edit Account "
+            },
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         ));
     let inner_area = inner.inner(popup);
@@ -552,7 +609,11 @@ fn render_form(f: &mut Frame, form: &FormState) {
     let mut lines: Vec<Line> = Vec::new();
     for (i, field) in form.fields.iter().enumerate() {
         let value = if field.secret {
-            "*".repeat(field.value.len())
+            if field.value.is_empty() {
+                String::new()
+            } else {
+                MASK.to_string()
+            }
         } else {
             field.value.clone()
         };
@@ -581,9 +642,16 @@ fn render_form(f: &mut Frame, form: &FormState) {
         lines.push(Line::from(Span::styled(err, Style::default().fg(BAD))));
     }
 
-    lines.push(Line::from(""));
+    lines.push(Line::from(
+        "CRN and MPIN are optional; both are needed to apply.",
+    ));
+    lines.push(Line::from("Name, Demat and client code are fetched automatically.").fg(MUTED));
     lines.push(Line::from(Span::styled(
-        " Tab: next  Enter: save  Esc: cancel",
+        if form.saving {
+            " Verifying login and fetching account details…  Esc: cancel"
+        } else {
+            " Tab: next  Enter: verify and save  Esc: cancel"
+        },
         Style::default().fg(MUTED),
     )));
 
@@ -684,15 +752,7 @@ fn render_detail(f: &mut Frame, app: &App, idx: usize) {
         Constraint::Length(10),
     ];
 
-    render_selectable_table(
-        f,
-        popup,
-        &title,
-        rows,
-        header,
-        widths,
-        app.detail_selected,
-    );
+    render_selectable_table(f, popup, &title, rows, header, widths, app.detail_selected);
 }
 
 fn render_confirm(f: &mut Frame, app: &App, idx: usize) {
@@ -732,4 +792,266 @@ fn render_confirm(f: &mut Frame, app: &App, idx: usize) {
         Paragraph::new(lines).alignment(Alignment::Center),
         inner_area,
     );
+}
+
+fn render_issues(f: &mut Frame, app: &App, area: Rect) {
+    let error_height = if app.issue_errors.is_empty() {
+        0
+    } else {
+        (app.issue_errors.len() as u16 + 1).min(area.height / 3)
+    };
+    let [list, errors] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(error_height)]).areas(area);
+    if app.issues.is_empty() {
+        let message = if app.issue_loading {
+            format!("{} Loading issues for all accounts…", app.spinner())
+        } else if app.accounts.is_empty() {
+            "Add an account in Accounts first.".into()
+        } else if !app.issue_errors.is_empty() {
+            "Could not load issues. See account errors below; r retries.".into()
+        } else {
+            "No applicable issues found. Press r to refresh.".into()
+        };
+        f.render_widget(
+            Paragraph::new(message)
+                .block(title_block(" Applicable Issues "))
+                .wrap(Wrap { trim: false }),
+            list,
+        );
+    } else {
+        let account_count = app
+            .accounts
+            .iter()
+            .map(|a| &a.demat)
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        let rows = app
+            .issues
+            .iter()
+            .map(|i| {
+                make_row(vec![
+                    Line::from(i.scrip.clone()).fg(WARN).bold(),
+                    Line::from(i.company.clone()),
+                    Line::from(format!("{} / {}", i.kind, i.group)),
+                    Line::from(i.closes.clone()),
+                    Line::from(format!(
+                        "{}/{}{}",
+                        i.applied_accounts.len(),
+                        account_count,
+                        if app.issue_errors.is_empty() { "" } else { "?" }
+                    ))
+                    .alignment(Alignment::Center),
+                ])
+            })
+            .collect();
+        let header = make_header(vec![
+            Line::from("Scrip"),
+            Line::from("Company"),
+            Line::from("Issue / Group"),
+            Line::from("Closes"),
+            Line::from("Applied").alignment(Alignment::Center),
+        ]);
+        render_selectable_table(
+            f,
+            list,
+            " Applicable Issues — Enter to expand ",
+            rows,
+            header,
+            vec![
+                Constraint::Length(12),
+                Constraint::Fill(2),
+                Constraint::Fill(1),
+                Constraint::Length(25),
+                Constraint::Length(9),
+            ],
+            app.issues_selected,
+        );
+    }
+    f.render_widget(
+        Paragraph::new(
+            app.issue_errors
+                .iter()
+                .map(|e| Line::from(e.clone()).fg(BAD))
+                .chain(
+                    (!app.issue_errors.is_empty())
+                        .then(|| Line::from("? Applied count may be incomplete.").fg(WARN)),
+                )
+                .collect::<Vec<_>>(),
+        )
+        .wrap(Wrap { trim: false }),
+        errors,
+    );
+}
+
+fn render_issue_detail(f: &mut Frame, app: &App) {
+    let Some(issue) = app.issues.get(app.issues_selected) else {
+        return;
+    };
+    let popup = centered_rect(96, 94, f.area());
+    f.render_widget(Clear, popup);
+    let block = title_block(" Issue Details / Apply to All Accounts ");
+    let inner = block.inner(popup);
+    f.render_widget(block, popup);
+    let [details, action, accounts, message] = Layout::vertical([
+        Constraint::Length(5),
+        Constraint::Length(3),
+        Constraint::Min(0),
+        Constraint::Length(2),
+    ])
+    .areas(inner);
+    let d = app.applicants.iter().find_map(|a| a.details.as_ref());
+    let mut lines = vec![
+        Line::from(format!("{} — {}", issue.scrip, issue.company))
+            .fg(ACCENT)
+            .bold(),
+        Line::from(format!(
+            "{} | {} | Opens: {} | Closes: {}",
+            issue.kind, issue.group, issue.opens, issue.closes
+        )),
+    ];
+    if let Some(d) = d {
+        lines.push(Line::from(format!(
+            "Manager: {} | {}",
+            issues::text(&d.raw, "clientName"),
+            issues::text(&d.raw, "shareGroupName")
+        )));
+        lines.push(Line::from(format!(
+            "Per unit: Rs {} | Min: {} | Max: {} | Multiple: {}",
+            money(app, d.price),
+            d.min,
+            d.max,
+            d.multiple
+        )));
+        lines.push(Line::from(format!(
+            "Company code: {} | Share value: {}",
+            issues::text(&d.raw, "companyCode"),
+            d.raw["shareValue"]
+        )));
+    } else if app.preparing {
+        lines.push(
+            Line::from(format!(
+                "{} Checking eligibility and loading bank details for each account…",
+                app.spinner()
+            ))
+            .fg(WARN),
+        );
+    }
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), details);
+    let ready = app
+        .applicants
+        .iter()
+        .filter(|a| a.ready())
+        .collect::<Vec<_>>();
+    let action_lines = vec![
+        Line::from(format!(
+            "Ready: {}/{} accounts",
+            ready.len(),
+            app.applicants.len()
+        ))
+        .fg(WARN)
+        .bold(),
+        Line::from(if app.applying {
+            "Submitting… Repeated input is blocked.".to_string()
+        } else {
+            format!(
+                "a: Apply to {} ready accounts | j/k: account | b: select bank | Esc: close",
+                ready.len()
+            )
+        }),
+        Line::from("Bank must match the stored CRN. Skipped accounts are excluded.").fg(MUTED),
+    ];
+    f.render_widget(Paragraph::new(action_lines), action);
+    let rows = app
+        .applicants
+        .iter()
+        .map(|a| {
+            let bank = a
+                .bank_selected
+                .and_then(|n| a.banks.get(n))
+                .or_else(|| a.banks.first())
+                .map(|b| {
+                    if a.bank_selected.is_some() {
+                        b.label.clone()
+                    } else {
+                        format!("{} (b: select)", b.label)
+                    }
+                })
+                .unwrap_or_else(|| "—".into());
+            let color = match a.state {
+                ApplicationState::Applied => GOOD,
+                ApplicationState::Failed(_) | ApplicationState::Unknown => BAD,
+                ApplicationState::Ready if a.bank_selected.is_some() => GOOD,
+                _ => WARN,
+            };
+            make_row(vec![
+                Line::from(a.account.name.clone()).bold(),
+                Line::from(bank),
+                Line::from(a.state.label().to_string()).fg(color),
+            ])
+        })
+        .collect();
+    render_selectable_table(
+        f,
+        accounts,
+        " Account Eligibility / Results ",
+        rows,
+        make_header(vec![
+            Line::from("Account"),
+            Line::from("Bank account"),
+            Line::from("Status"),
+        ]),
+        vec![
+            Constraint::Percentage(19),
+            Constraint::Percentage(45),
+            Constraint::Percentage(36),
+        ],
+        app.applicant_selected,
+    );
+    let selected_status = app
+        .applicants
+        .get(app.applicant_selected)
+        .map(|a| format!("{}: {}", a.account.name, a.state.label()))
+        .unwrap_or_default();
+    f.render_widget(
+        Paragraph::new(vec![
+            Line::from(app.message.clone()).fg(WARN),
+            Line::from(selected_status),
+        ])
+        .wrap(Wrap { trim: false }),
+        message,
+    );
+}
+
+fn render_apply_dialog(f: &mut Frame, app: &App) {
+    let popup = centered_rect(72, 50, f.area());
+    let block = title_block(" Apply — Units per Account ").padding(Padding::horizontal(2));
+    let inner = block.inner(popup);
+    f.render_widget(Clear, popup);
+    f.render_widget(block, popup);
+    let ready = app
+        .applicants
+        .iter()
+        .filter(|a| a.ready())
+        .collect::<Vec<_>>();
+    let quantity = app.quantity.parse::<u64>().unwrap_or(0);
+    let total: f64 = ready
+        .iter()
+        .filter_map(|a| a.details.as_ref())
+        .map(|d| d.price * quantity as f64)
+        .sum();
+    let lines = vec![
+        Line::from(format!("Units per account: [{}]", app.quantity))
+            .fg(ACCENT)
+            .bold(),
+        Line::from(format!(
+            "{} ready accounts | Total: Rs {}",
+            ready.len(),
+            money(app, total)
+        )),
+        Line::from(""),
+        Line::from("Digits / Backspace: edit units"),
+        Line::from("Enter: submit applications  Esc: cancel").fg(WARN),
+        Line::from(app.message.clone()).fg(BAD),
+    ];
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
